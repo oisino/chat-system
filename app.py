@@ -1,12 +1,30 @@
 import json
+import uuid
+import os
 from flask import Flask, render_template, request, Response
 from langchain_anthropic import ChatAnthropic
 from langchain_core.tools import tool
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langfuse import Langfuse, observe
 from zendesk import search_articles
-from config import ANTHROPIC_API_KEY
+from config import (
+    ANTHROPIC_API_KEY,
+    LANGFUSE_PUBLIC_KEY,
+    LANGFUSE_SECRET_KEY,
+    LANGFUSE_HOST,
+)
+
+# Set LangFuse environment variables
+os.environ["LANGFUSE_PUBLIC_KEY"] = LANGFUSE_PUBLIC_KEY or ""
+os.environ["LANGFUSE_SECRET_KEY"] = LANGFUSE_SECRET_KEY or ""
+os.environ["LANGFUSE_HOST"] = LANGFUSE_HOST or "https://cloud.langfuse.com"
 
 app = Flask(__name__)
+
+# =============================================================================
+# LANGFUSE CLIENT
+# =============================================================================
+langfuse = Langfuse()
 
 # =============================================================================
 # INTENT CONFIGURATION (easy to extend - just add new intents here)
@@ -47,6 +65,7 @@ llm = ChatAnthropic(
 # =============================================================================
 # INTENT CLASSIFIER
 # =============================================================================
+@observe(name="classify_intent")
 def classify_intent(message: str) -> str:
     """Use Claude to classify the user's intent."""
     intent_descriptions = "\n".join([
@@ -108,6 +127,7 @@ def extract_text_content(content) -> str:
     return str(content) if content else ""
 
 
+@observe(name="search_and_respond")
 def handle_search_response(message: str, config: dict) -> str:
     """Search docs and generate response using intent-specific prompt."""
     system_prompt = config.get("prompt", "You are a helpful assistant.")
@@ -142,6 +162,7 @@ def handle_search_response(message: str, config: dict) -> str:
     return extract_text_content(response.content) or "I couldn't complete the search. Please try again."
 
 
+@observe(name="handle_intent")
 def handle_intent(intent: str, message: str) -> str:
     """Route to the appropriate handler based on intent."""
     config = INTENTS[intent]
@@ -162,19 +183,30 @@ def index():
     return render_template("index.html")
 
 
+@observe(name="chat_request")
+def process_chat(message: str, session_id: str) -> str:
+    """Process a chat message with LangFuse tracing."""
+    # Step 1: Classify intent
+    intent = classify_intent(message)
+
+    # Step 2: Handle based on intent
+    response = handle_intent(intent, message)
+
+    return response
+
+
 @app.route("/chat", methods=["POST"])
 def chat():
     message = request.json.get("message", "")
+    session_id = request.json.get("session_id", str(uuid.uuid4()))
 
     def generate():
-        # Step 1: Classify intent
-        intent = classify_intent(message)
-
-        # Step 2: Handle based on intent
-        response = handle_intent(intent, message)
-
+        response = process_chat(message, session_id)
         yield f"data: {json.dumps(response)}\n\n"
         yield "data: [DONE]\n\n"
+
+        # Flush traces
+        langfuse.flush()
 
     return Response(generate(), mimetype="text/event-stream")
 

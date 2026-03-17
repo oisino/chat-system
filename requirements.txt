@@ -4,3 +4,4 @@ langchain-anthropic
 beautifulsoup4
 requests
 python-dotenv
+langfuse
